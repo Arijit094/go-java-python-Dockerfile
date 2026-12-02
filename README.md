@@ -123,6 +123,38 @@ docker images product-catalog:dev
 8. **Why avoid `:latest` tags in ArgoCD?**
    `:latest` is mutable, so ArgoCD cannot reliably detect image updates or perform deterministic rollbacks. Immutable Git SHA tags solve both.
 
+
+
+
+### Simple steps:
+
+Stage 1 (Builder): Download Go packages (go mod download) and compile your code into a single binary file (go build).
+
+Stage 2 (Runtime): Throw away the Go compiler and source code, copy only that one binary into a tiny, locked-down image (distroless), and run it.
+
+The extra flags (--mount=type=cache, TARGETARCH, -ldflags="-s -w") are just optional polish to make CI builds faster, the binary smaller, and the image work on both x86 and AWS Graviton nodes.
+
+If you want the bare-minimum version that is easiest to read and memorize:
+
+```dockerfile
+FROM golang:1.26-alpine AS builder
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/product-catalog .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+WORKDIR /app
+COPY --from=builder --chown=nonroot:nonroot /out/product-catalog /app/product-catalog
+ENV PRODUCT_CATALOG_PORT=8080
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/app/product-catalog"]
+```
+
+### Both work the exact same way—the first one just adds build caching and multi-arch support for
+
 ### EKS & GitOps
 9. **Why IRSA instead of AWS credentials in environment variables?**
    IRSA binds a Kubernetes `ServiceAccount` to an IAM Role via OIDC, issuing short-lived least-privilege STS tokens with zero hardcoded secrets.
