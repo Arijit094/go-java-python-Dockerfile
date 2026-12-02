@@ -344,3 +344,17 @@ docker run --rm -p 8080:8080 -e AD_PORT=8080 ad-service:latest
 **9. What is the difference between the Production and Bare-Minimum Dockerfiles?**
 > Both produce the exact same Distroless runtime image. The Production version adds Gradle metadata layer-caching, BuildKit cache mounts (`--mount=type=cache`), explicit file ownership (`--chown=nonroot:nonroot`), and `-XX:+UseG1GC` for faster CI builds and stricter EKS hardening.
 
+Before writing src/ad/Dockerfile, I inspect the repository for 6 specific facts so the image matches the code and build system:
+
+Java Version (build.gradle / .java-version): sourceCompatibility and targetCompatibility are set to VERSION_21, which dictates JDK 21 in the builder and Java 21 in the runtime.
+
+Build Tool & Output Name (gradlew, settings.gradle, gradle.lockfile): Confirms Gradle Wrapper is used (no manual Gradle install needed), gradle.lockfile exists for deterministic dependency caching, and rootProject.name = 'opentelemetry-demo-ad' determines the installDist output folder (build/install/opentelemetry-demo-ad/).
+
+Cross-Directory Dependencies (build.gradle → copyProtos): copyProtos reads .proto files from ../../pb, which tells me the Docker build context must be the repo root (.) and pb/ must be copied into the builder.
+
+Native Build Plugins (build.gradle → com.google.protobuf): protoc downloads a glibc-linked binary, which tells me to use a Debian-based builder (jammy) rather than Alpine (musl) to avoid build failures.
+
+Main Class & Packaging (build.gradle → application plugin): installDist puts all JARs in lib/, and mainClass is oteldemo.AdService—allowing me to run java -cp "/app/lib/*" oteldemo.AdService directly in Distroless without needing a shell for bin/Ad.
+
+Runtime Port & Instrumentation (README.md + build.gradle): Confirms AD_PORT=8080 for EXPOSE/health probes and opentelemetryInstrumentationVersion = "2.34.0" so I bundle the matching opentelemetry-javaagent.jar and Log4j MDC env var.
+
