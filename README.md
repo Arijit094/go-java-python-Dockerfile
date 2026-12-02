@@ -74,7 +74,27 @@ README.md
 DOCKER_BUILDKIT=1 docker build -t product-catalog:dev .
 docker images product-catalog:dev
 ```
+Run it in PowerShell with:
 
+```PowerShell
+docker run -d --name product-catalog -p 8080:8080 `
+  -e PRODUCT_CATALOG_PORT=8080 `
+  -e DB_CONNECTION_STRING="postgres://user:password@host.docker.internal:5432/otel?sslmode=disable" `
+  product-catalog:dev
+```
+### Basic test (without DB, just to verify the container starts):
+
+```PowerShell
+docker run --rm -p 8080:8080 product-catalog:dev
+```
+# (Note: Since your main.go connects to PostgreSQL on startup via DB_CONNECTION_STRING, it will log a DB connection error and exit if Postgres isn't running yet—that's expected.)
+
+### Check logs / remove container:
+
+```PowerShell
+docker logs -f product-catalog
+docker rm -f product-catalog
+```
 ---
 
 ## Why & How It Was Built
