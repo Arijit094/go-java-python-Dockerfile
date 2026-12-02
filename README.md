@@ -180,3 +180,167 @@ ENTRYPOINT ["/app/product-catalog"]
    IRSA binds a Kubernetes `ServiceAccount` to an IAM Role via OIDC, issuing short-lived least-privilege STS tokens with zero hardcoded secrets.
 10. **How does ArgoCD prevent configuration drift?**
     With automated self-heal enabled, ArgoCD continuously reconciles EKS state against Git and automatically reverts manual `kubectl` changes.
+
+
+
+
+
+
+
+
+### Ad Service (`src/ad`) — Docker & Interview Guide
+
+Optimized multi-stage `Dockerfile` for the Java 21 **Ad Service** (`oteldemo.AdService`), built for **AWS EKS**, **ECR + Trivy**, **HPA**, and **OpenTelemetry**.
+
+---
+
+## Why & How We Built It
+
+- **Smaller & Safer Images:** Multi-stage build separates the heavy JDK/Gradle compiler from the runtime, cutting image size and removing OS packages that trigger Trivy/ECR CVEs.
+- **Zero Root Privileges:** Runs on **Distroless (`nonroot`, UID `65532`)** with no shell or package manager—meeting Kubernetes `Restricted` Pod Security Standards.
+- **Repo-Root Protobuf Support:** `build.gradle` pulls `.proto` files from `../../pb`, so the builder mirrors the repo layout (`pb/` + `src/ad/`).
+- **EKS & HPA Ready:** Bundles the OpenTelemetry Java Agent (`v2.34.0`) and sets `-XX:MaxRAMPercentage=75.0` so the JVM respects Kubernetes memory limits.
+
+---
+
+## Dockerfiles
+
+### 1. Production / CI-Ready `src/ad/Dockerfile` (Recommended)
+
+Optimized for **CI/CD layer caching**, **Trivy/ECR security**, and **HPA stability**:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+
+FROM eclipse-temurin:21-jdk-jammy AS builder
+WORKDIR /workspace/src/ad
+
+# Copy Gradle metadata first to cache dependencies across code changes
+COPY src/ad/gradlew src/ad/build.gradle src/ad/settings.gradle src/ad/gradle.lockfile ./
+COPY src/ad/gradle ./gradle
+RUN chmod +x gradlew
+
+RUN --mount=type=cache,target=/root/.gradle \
+    ./gradlew --no-daemon downloadRepos
+
+# Copy shared protos (../../pb) and service source
+COPY pb /workspace/pb
+COPY src/ad/src ./src
+
+RUN --mount=type=cache,target=/root/.gradle \
+    ./gradlew --no-daemon installDist -x test
+
+ARG OTEL_AGENT_VERSION=2.34.0
+ADD --chmod=0644 \
+    [https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v$](https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v$){OTEL_AGENT_VERSION}/opentelemetry-javaagent.jar \
+    /workspace/opentelemetry-javaagent.jar
+
+FROM gcr.io/distroless/java21-debian12:nonroot AS runtime
+WORKDIR /app
+
+COPY --from=builder --chown=nonroot:nonroot /workspace/src/ad/build/install/opentelemetry-demo-ad/lib ./lib
+COPY --from=builder --chown=nonroot:nonroot /workspace/opentelemetry-javaagent.jar ./opentelemetry-javaagent.jar
+
+ENV AD_PORT=8080 \
+    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC" \
+    OTEL_INSTRUMENTATION_LOG4J_APPENDER_EXPERIMENTAL_MDC_ATTRIBUTES_INCLUDED=true
+
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["java", "-javaagent:/app/opentelemetry-javaagent.jar", "-cp", "/app/lib/*", "oteldemo.AdService"]
+```
+
+### 2. Bare-Minimum `src/ad/Dockerfile` (Easy to Memorize)
+
+Same Distroless non-root runtime, OTel agent, and JVM memory safety in 13 lines (trades off Gradle layer caching):
+
+```dockerfile
+FROM eclipse-temurin:21-jdk-jammy AS builder
+WORKDIR /workspace/src/ad
+COPY pb /workspace/pb
+COPY src/ad .
+RUN chmod +x gradlew && ./gradlew --no-daemon installDist -x test
+ADD [https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v2.34.0/opentelemetry-javaagent.jar](https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v2.34.0/opentelemetry-javaagent.jar) /opentelemetry-javaagent.jar
+
+FROM gcr.io/distroless/java21-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /workspace/src/ad/build/install/opentelemetry-demo-ad/lib ./lib
+COPY --from=builder /opentelemetry-javaagent.jar ./opentelemetry-javaagent.jar
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0"
+EXPOSE 8080
+ENTRYPOINT ["java", "-javaagent:/app/opentelemetry-javaagent.jar", "-cp", "/app/lib/*", "oteldemo.AdService"]
+```
+
+### Recommended `.dockerignore` (Repo Root)
+
+Prevents local `.gradle/` and `build/` folders from bloating the build context:
+
+```text
+**/.git
+**/.gradle
+**/build
+.DS_Store
+```
+
+---
+
+## Line-by-Line Cheat Sheet
+
+| Line / Instruction | What It Does | Why It Matters |
+| :--- | :--- | :--- |
+| `FROM eclipse-temurin:21-jdk-jammy AS builder` | Uses Debian-based JDK 21 to compile | `protoc` needs `glibc` (fails on Alpine `musl`) |
+| `COPY gradlew build.gradle ...` before `src/` | Separates dependency & code layers | Code commits reuse cached Gradle dependencies |
+| `RUN --mount=type=cache,target=/root/.gradle` | Persists Gradle cache across CI builds | Speeds up pipeline builds before ECR push |
+| `COPY pb /workspace/pb` | Copies shared `.proto` definitions | Lets `build.gradle` resolve `../../pb` |
+| `./gradlew --no-daemon installDist -x test` | Builds app & bundles JARs into `lib/` | `-x test` keeps builds fast (tests run in CI) |
+| `ADD .../opentelemetry-javaagent.jar` | Downloads OTel auto-instrumentation agent | Captures traces & Log4j MDC attributes |
+| `FROM gcr.io/distroless/java21-debian12:nonroot` | Minimal Java 21 runtime, no shell, UID `65532` | Minimal Trivy CVEs + non-root EKS security |
+| `COPY --chown=nonroot:nonroot .../lib ./lib` | Copies only compiled JARs owned by `65532` | Supports `readOnlyRootFilesystem: true` in EKS |
+| `JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC"` | Caps JVM heap at 75% + predictable GC | Prevents `OOMKilled` & false 70% CPU HPA spikes |
+| `ENTRYPOINT ["java", "-javaagent:...", "-cp", "/app/lib/*", "oteldemo.AdService"]` | Starts Java directly without `/bin/sh` | Distroless has no shell for Gradle's `bin/Ad` |
+
+---
+
+## Build & Run
+
+Always run from the **repository root** (so `pb/` is in the build context):
+
+```bash
+# Build image
+docker build -f ./src/ad/Dockerfile -t ad-service:latest .
+
+# Run locally
+docker run --rm -p 8080:8080 -e AD_PORT=8080 ad-service:latest
+```
+
+---
+
+## Interview Cross-Questions & Quick Answers
+
+**1. Why use a multi-stage build instead of a single JDK image?**
+> A single JDK image ships compilers, Gradle, and source code to production (~450MB+ with many CVEs). Multi-stage keeps only the JRE and compiled JARs, shrinking the image and speeding up EKS pod pulls during HPA scaling.
+
+**2. Why Distroless instead of Alpine or Ubuntu?**
+> Distroless has no shell (`sh`/`bash`), `apt`, or `curl`. That eliminates most OS-level CVEs in Trivy/ECR scans and prevents attackers from running shell commands if the app is compromised.
+
+**3. Why use `jammy` (Debian) in the builder stage instead of Alpine?**
+> Gradle's `protobuf` plugin downloads a `protoc` binary compiled against `glibc`. Alpine uses `musl`, which causes `protoc` to fail unless extra compatibility libraries are installed.
+
+**4. Why run `java -cp /app/lib/* oteldemo.AdService` instead of Gradle's `bin/Ad` script?**
+> `bin/Ad` is a `#!/bin/sh` script. Because Distroless has no shell, invoking `java` directly with the exec-form `ENTRYPOINT` is required—and also ensures Kubernetes `SIGTERM` signals reach the Java process cleanly for zero-downtime rolling updates.
+
+**5. Why run `docker build` from the repo root instead of `src/ad/`?**
+> `src/ad/build.gradle` has a `copyProtos` task pointing to `../../pb`. Docker cannot access files outside its build context, so building from the root lets the builder copy both `pb/` and `src/ad/`.
+
+**6. How does `-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC` help with EKS and HPA?**
+> Capping heap at 75% of the Pod's cgroup memory limit prevents `OOMKilled` restarts while leaving room for Metaspace, threads, and the OTel agent. `-XX:+UseG1GC` keeps GC CPU pauses predictable so GC churn doesn't falsely trigger the 70% CPU HPA threshold.
+
+**7. Why skip tests (`-x test`) inside the Dockerfile?**
+> Unit tests belong in the CI pipeline stage before `docker build`. Running them inside Docker slows down image builds and forces test dependencies into the build cache.
+
+**8. How do you debug a Distroless container in EKS if there is no shell?**
+> Use Kubernetes ephemeral debug containers (`kubectl debug -it <pod> --image=busybox --target=<container>`) to inspect processes or network traffic without weakening the production image.
+
+**9. What is the difference between the Production and Bare-Minimum Dockerfiles?**
+> Both produce the exact same Distroless runtime image. The Production version adds Gradle metadata layer-caching, BuildKit cache mounts (`--mount=type=cache`), explicit file ownership (`--chown=nonroot:nonroot`), and `-XX:+UseG1GC` for faster CI builds and stricter EKS hardening.
+
