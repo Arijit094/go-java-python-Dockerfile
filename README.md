@@ -188,7 +188,7 @@ ENTRYPOINT ["/app/product-catalog"]
 
 
 
-### Ad Service (`src/ad`) — Docker & Interview Guide
+# Ad Service (`src/ad`) — Docker & Interview Guide
 
 Optimized multi-stage `Dockerfile` for the Java 21 **Ad Service** (`oteldemo.AdService`), built for **AWS EKS**, **ECR + Trivy**, **HPA**, and **OpenTelemetry**.
 
