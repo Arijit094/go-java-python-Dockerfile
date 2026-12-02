@@ -182,6 +182,24 @@ ENTRYPOINT ["/app/product-catalog"]
     With automated self-heal enabled, ArgoCD continuously reconciles EKS state against Git and automatically reverts manual `kubectl` changes.
 
 
+### Pre-Build Source Code Checklist (Interview Question)
+
+**Q: Before writing this Dockerfile, what information did you gather from the source code?**
+
+> Before writing any Dockerfile, I inspect the source code for **6 things**: the exact language version, whether dependencies need C libraries (`CGO`), any pre-build code generation, what runtime files the binary reads on disk, what ports/env vars it requires, and what clutter to exclude in `.dockerignore`.
+
+| What I Checked | Where in Source Code | Impact on the Dockerfile |
+| :--- | :--- | :--- |
+| **Go version** | `go.mod` (`go 1.26.0`) | Selected `golang:1.26-alpine` as the builder image |
+| **Cgo vs. Pure Go** | `go.mod` (`lib/pq`, `grpc`, `otel`) | Pure-Go dependencies → safe to use `CGO_ENABLED=0` + `distroless/static` |
+| **Generated code** | `genproto/` & `flags/` | Already committed → no `protoc` or codegen tools needed in Stage 1 |
+| **Runtime assets** | `main.go` (`DB_CONNECTION_STRING`) | Reads products from PostgreSQL, not local JSON → only copy the compiled binary |
+| **Ports & required envs** | `main.go` (`PRODUCT_CATALOG_PORT`) | Set `EXPOSE 8080` and default `ENV PRODUCT_CATALOG_PORT=8080` |
+| **Build context clutter** | Folder tree (`*.exe`, `*.bak`) | Added `.dockerignore` to exclude Windows binaries, backups, and test files |
+
+
+
+
 
 
 
