@@ -125,44 +125,45 @@ grpcurl -plaintext localhost:3550 list
 Optimized for **CI/CD layer caching**, **Trivy/ECR security**, and **HPA stability**:
 
 ```dockerfile
-# syntax=docker/dockerfile:1.7
+FROM gradle:8.9-jdk21 AS builder
 
-FROM eclipse-temurin:21-jdk-jammy AS builder
-WORKDIR /workspace/src/ad
+USER root
+WORKDIR /src
 
-# Copy Gradle metadata first to cache dependencies across code changes
-COPY src/ad/gradlew src/ad/build.gradle src/ad/settings.gradle src/ad/gradle.lockfile ./
+COPY src/ad/gradlew src/ad/settings.gradle src/ad/build.gradle ./
 COPY src/ad/gradle ./gradle
-RUN chmod +x gradlew
 
-RUN --mount=type=cache,target=/root/.gradle \
-    ./gradlew --no-daemon downloadRepos
+COPY pb ./proto
 
-# Copy shared protos (../../pb) and service source
-COPY pb /workspace/pb
+RUN gradle --no-daemon downloadRepos -PprotoSourceDir=./proto
+
 COPY src/ad/src ./src
 
-RUN --mount=type=cache,target=/root/.gradle \
-    ./gradlew --no-daemon installDist -x test
+RUN gradle --no-daemon installDist -PprotoSourceDir=./proto
 
-ARG OTEL_AGENT_VERSION=2.34.0
-ADD --chmod=0644 \
-    [https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v$](https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v$){OTEL_AGENT_VERSION}/opentelemetry-javaagent.jar \
-    /workspace/opentelemetry-javaagent.jar
 
-FROM gcr.io/distroless/java21-debian12:nonroot AS runtime
+FROM eclipse-temurin:21.0.6_7-jre-noble AS release
+
 WORKDIR /app
 
-COPY --from=builder --chown=nonroot:nonroot /workspace/src/ad/build/install/opentelemetry-demo-ad/lib ./lib
-COPY --from=builder --chown=nonroot:nonroot /workspace/opentelemetry-javaagent.jar ./opentelemetry-javaagent.jar
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
-ENV AD_PORT=8080 \
-    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC" \
-    OTEL_INSTRUMENTATION_LOG4J_APPENDER_EXPERIMENTAL_MDC_ATTRIBUTES_INCLUDED=true
+ADD https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v2.20.1/opentelemetry-javaagent.jar \
+    /app/opentelemetry-javaagent.jar
 
-EXPOSE 8080
-USER nonroot:nonroot
-ENTRYPOINT ["java", "-javaagent:/app/opentelemetry-javaagent.jar", "-cp", "/app/lib/*", "oteldemo.AdService"]
+RUN chmod 0444 /app/opentelemetry-javaagent.jar
+
+COPY --from=builder --chown=app:app /src/build/install/opentelemetry-demo-ad/ ./
+
+ENV AD_PORT=9555
+
+EXPOSE 9555
+
+USER 10001:10001
+
+ENTRYPOINT ["./bin/Ad"]
+
 ```
 
 ### 2. Bare-Minimum `src/ad/Dockerfile` (Easy to Memorize)
@@ -201,18 +202,6 @@ Prevents local `.gradle/` and `build/` folders from bloating the build context:
 
 ## Line-by-Line Cheat Sheet
 
-| Line / Instruction | What It Does | Why It Matters |
-| :--- | :--- | :--- |
-| `FROM eclipse-temurin:21-jdk-jammy AS builder` | Uses Debian-based JDK 21 to compile | `protoc` needs `glibc` (fails on Alpine `musl`) |
-| `COPY gradlew build.gradle ...` before `src/` | Separates dependency & code layers | Code commits reuse cached Gradle dependencies |
-| `RUN --mount=type=cache,target=/root/.gradle` | Persists Gradle cache across CI builds | Speeds up pipeline builds before ECR push |
-| `COPY pb /workspace/pb` | Copies shared `.proto` definitions | Lets `build.gradle` resolve `../../pb` |
-| `./gradlew --no-daemon installDist -x test` | Builds app & bundles JARs into `lib/` | `-x test` keeps builds fast (tests run in CI) |
-| `ADD .../opentelemetry-javaagent.jar` | Downloads OTel auto-instrumentation agent | Captures traces & Log4j MDC attributes |
-| `FROM gcr.io/distroless/java21-debian12:nonroot` | Minimal Java 21 runtime, no shell, UID `65532` | Minimal Trivy CVEs + non-root EKS security |
-| `COPY --chown=nonroot:nonroot .../lib ./lib` | Copies only compiled JARs owned by `65532` | Supports `readOnlyRootFilesystem: true` in EKS |
-| `JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC"` | Caps JVM heap at 75% + predictable GC | Prevents `OOMKilled` & false 70% CPU HPA spikes |
-| `ENTRYPOINT ["java", "-javaagent:...", "-cp", "/app/lib/*", "oteldemo.AdService"]` | Starts Java directly without `/bin/sh` | Distroless has no shell for Gradle's `bin/Ad` |
 
 ---
 
@@ -222,56 +211,17 @@ Always run from the **repository root** (so `pb/` is in the build context):
 
 ```bash
 # Build image
-docker build -f ./src/ad/Dockerfile -t ad-service:latest .
+ docker build --no-cache   -f src/ad/Dockerfile   -t ad-service:local .
 
 # Run locally
-docker run --rm -p 8080:8080 -e AD_PORT=8080 ad-service:latest
+docker run -d \
+  --name ad-service \
+  -p 9555:9555 \
+  ad-service:local
 ```
 
 ---
 
-## Interview Cross-Questions & Quick Answers
-
-**1. Why use a multi-stage build instead of a single JDK image?**
-> A single JDK image ships compilers, Gradle, and source code to production (~450MB+ with many CVEs). Multi-stage keeps only the JRE and compiled JARs, shrinking the image and speeding up EKS pod pulls during HPA scaling.
-
-**2. Why Distroless instead of Alpine or Ubuntu?**
-> Distroless has no shell (`sh`/`bash`), `apt`, or `curl`. That eliminates most OS-level CVEs in Trivy/ECR scans and prevents attackers from running shell commands if the app is compromised.
-
-**3. Why use `jammy` (Debian) in the builder stage instead of Alpine?**
-> Gradle's `protobuf` plugin downloads a `protoc` binary compiled against `glibc`. Alpine uses `musl`, which causes `protoc` to fail unless extra compatibility libraries are installed.
-
-**4. Why run `java -cp /app/lib/* oteldemo.AdService` instead of Gradle's `bin/Ad` script?**
-> `bin/Ad` is a `#!/bin/sh` script. Because Distroless has no shell, invoking `java` directly with the exec-form `ENTRYPOINT` is required—and also ensures Kubernetes `SIGTERM` signals reach the Java process cleanly for zero-downtime rolling updates.
-
-**5. Why run `docker build` from the repo root instead of `src/ad/`?**
-> `src/ad/build.gradle` has a `copyProtos` task pointing to `../../pb`. Docker cannot access files outside its build context, so building from the root lets the builder copy both `pb/` and `src/ad/`.
-
-**6. How does `-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC` help with EKS and HPA?**
-> Capping heap at 75% of the Pod's cgroup memory limit prevents `OOMKilled` restarts while leaving room for Metaspace, threads, and the OTel agent. `-XX:+UseG1GC` keeps GC CPU pauses predictable so GC churn doesn't falsely trigger the 70% CPU HPA threshold.
-
-**7. Why skip tests (`-x test`) inside the Dockerfile?**
-> Unit tests belong in the CI pipeline stage before `docker build`. Running them inside Docker slows down image builds and forces test dependencies into the build cache.
-
-**8. How do you debug a Distroless container in EKS if there is no shell?**
-> Use Kubernetes ephemeral debug containers (`kubectl debug -it <pod> --image=busybox --target=<container>`) to inspect processes or network traffic without weakening the production image.
-
-**9. What is the difference between the Production and Bare-Minimum Dockerfiles?**
-> Both produce the exact same Distroless runtime image. The Production version adds Gradle metadata layer-caching, BuildKit cache mounts (`--mount=type=cache`), explicit file ownership (`--chown=nonroot:nonroot`), and `-XX:+UseG1GC` for faster CI builds and stricter EKS hardening.
-
-# Before writing src/ad/Dockerfile, I inspect the repository for 6 specific facts so the image matches the code and build system:
-
-### Java Version (build.gradle / .java-version): sourceCompatibility and targetCompatibility are set to VERSION_21, which dictates JDK 21 in the builder and Java 21 in the runtime.
-
-### Build Tool & Output Name (gradlew, settings.gradle, gradle.lockfile): Confirms Gradle Wrapper is used (no manual Gradle install needed), gradle.lockfile exists for deterministic dependency caching, and rootProject.name = 'opentelemetry-demo-ad' determines the installDist output folder (build/install/opentelemetry-demo-ad/).
-
-### Cross-Directory Dependencies (build.gradle → copyProtos): copyProtos reads .proto files from ../../pb, which tells me the Docker build context must be the repo root (.) and pb/ must be copied into the builder.
-
-### Native Build Plugins (build.gradle → com.google.protobuf): protoc downloads a glibc-linked binary, which tells me to use a Debian-based builder (jammy) rather than Alpine (musl) to avoid build failures.
-
-### Main Class & Packaging (build.gradle → application plugin): installDist puts all JARs in lib/, and mainClass is oteldemo.AdService—allowing me to run java -cp "/app/lib/*" oteldemo.AdService directly in Distroless without needing a shell for bin/Ad.
-
-### Runtime Port & Instrumentation (README.md + build.gradle): Confirms AD_PORT=8080 for EXPOSE/health probes and opentelemetryInstrumentationVersion = "2.34.0" so I bundle the matching opentelemetry-javaagent.jar and Log4j MDC env var.
 
 
 
