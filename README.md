@@ -8,10 +8,6 @@ A secure, minimalist multi-stage Docker build for the **OpenTelemetry Demo `prod
 
 ---
 
-## Quick Summary (30-Second Pitch)
-
-> I replaced the upstream Dockerfile with a **two-stage BuildKit build**. Stage 1 (`golang:1.26-alpine`) caches `go.mod`/`go.sum` first and compiles a static, stripped binary (`CGO_ENABLED=0`, `-ldflags="-s -w"`). Stage 2 copies only that binary into `gcr.io/distroless/static-debian12:nonroot` (UID `65532`), reducing image size from **~850 MB to ~18 MB** with zero shell or OS packages for attackers or CVEs.
-
 ---
 
 ## Dockerfile (`src/product-catalog/Dockerfile`)
@@ -96,29 +92,6 @@ docker run -d \
 
 ## Interview Cross-Questions (1-Hour Review)
 
-### Dockerfile & Go
-1. **Why Distroless instead of Alpine?**
-   Alpine includes `sh` and `apk` (larger attack surface). Distroless has neither, so attackers cannot spawn a shell or download tools, and vulnerability scans stay clean.
-2. **Why Distroless instead of `scratch`?**
-   `scratch` lacks root CA certificates (TLS/HTTPS calls fail) and `/etc/passwd` non-root users. Distroless includes both.
-3. **How do you debug a Distroless container without a shell?**
-   Use Kubernetes ephemeral debug containers (`kubectl debug -it <pod> --image=busybox --target=product-catalog`) alongside OpenTelemetry logs, metrics, and traces in Grafana.
-4. **What does `CGO_ENABLED=0` do, and when does it break?**
-   It disables Cgo to produce a static binary with no `glibc` dependency. It breaks if a dependency uses C bindings (e.g., SQLite); here `github.com/lib/pq` is pure Go, so it works cleanly.
-5. **Why use exec-form `ENTRYPOINT ["/app/product-catalog"]`?**
-   It runs the binary as PID 1 so `SIGTERM` from Kubernetes goes directly to the app instead of being swallowed by a shell process.
-
-### Security & CI/CD
-6. **Why run as UID `65532` (`nonroot`)?**
-   Containers share the host kernel; running non-root limits blast radius on container escape and satisfies Kubernetes `runAsNonRoot: true`.
-7. **Does this work with `readOnlyRootFilesystem: true`?**
-   Yes—`product-catalog` reads from PostgreSQL (`DB_CONNECTION_STRING`) and does not write to local disk.
-8. **Why avoid `:latest` tags in ArgoCD?**
-   `:latest` is mutable, so ArgoCD cannot reliably detect image updates or perform deterministic rollbacks. Immutable Git SHA tags solve both.
-
-
-
-
 ### 
 Test your Product Catalog
 Once installed, run:
@@ -129,35 +102,10 @@ Using Windows PowerShell (recommended)
 If you have Go installed, run:
 go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest]
 ```
+```test:
+grpcurl -plaintext localhost:3550 list
+```
 
-
-### Pre-Build Source Code Checklist (Interview Question)
-
-**Q: Before writing this Dockerfile, what information did you gather from the source code?**
-
-> Before writing any Dockerfile, I inspect the source code for **6 things**: the exact language version, whether dependencies need C libraries (`CGO`), any pre-build code generation, what runtime files the binary reads on disk, what ports/env vars it requires, and what clutter to exclude in `.dockerignore`.
-
-| What I Checked | Where in Source Code | Impact on the Dockerfile |
-| :--- | :--- | :--- |
-| **Go version** | `go.mod` (`go 1.26.0`) | Selected `golang:1.26-alpine` as the builder image |
-| **Cgo vs. Pure Go** | `go.mod` (`lib/pq`, `grpc`, `otel`) | Pure-Go dependencies → safe to use `CGO_ENABLED=0` + `distroless/static` |
-| **Generated code** | `genproto/` & `flags/` | Already committed → no `protoc` or codegen tools needed in Stage 1 |
-| **Runtime assets** | `main.go` (`DB_CONNECTION_STRING`) | Reads products from PostgreSQL, not local JSON → only copy the compiled binary |
-| **Ports & required envs** | `main.go` (`PRODUCT_CATALOG_PORT`) | Set `EXPOSE 8080` and default `ENV PRODUCT_CATALOG_PORT=8080` |
-| **Build context clutter** | Folder tree (`*.exe`, `*.bak`) | Added `.dockerignore` to exclude Windows binaries, backups, and test files |
-
-
-
-
-
-
-
-
-
-
-# Ad Service (`src/ad`) — Docker & Interview Guide
-
-Optimized multi-stage `Dockerfile` for the Java 21 **Ad Service** (`oteldemo.AdService`), built for **AWS EKS**, **ECR + Trivy**, **HPA**, and **OpenTelemetry**.
 
 ---
 
