@@ -17,42 +17,44 @@ A secure, minimalist multi-stage Docker build for the **OpenTelemetry Demo `prod
 ## Dockerfile (`src/product-catalog/Dockerfile`)
 
 ```dockerfile
-# syntax=docker/dockerfile:1.7
+FROM golang:1.22.12-alpine3.21 AS builder
 
-# Stage 1: Builder (Go 1.26 static binary)
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+WORKDIR /src
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Copy Go dependency files
+COPY src/product-catalog/go.mod src/product-catalog/go.sum ./
 
-WORKDIR /app
+# Download dependencies
+RUN go mod download
 
-# Cache dependencies separately from application source
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download && go mod verify
+# Copy application source code and product JSON files
+COPY src/product-catalog/ ./
 
-# Compile static, stripped binary
-COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/product-catalog .
+# Compile the Go application
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/product-catalog .
 
-# Stage 2: Runtime (Distroless & Non-Root)
-FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+# Minimal runtime image
+FROM gcr.io/distroless/static-debian12:nonroot AS release
 
 WORKDIR /app
 
-COPY --from=builder --chown=nonroot:nonroot /out/product-catalog /app/product-catalog
+# Copy product data
+COPY --from=builder --chown=nonroot:nonroot /src/products ./products
 
-ENV PRODUCT_CATALOG_PORT=8080
+# Copy compiled executable
+COPY --from=builder --chown=nonroot:nonroot /out/product-catalog ./product-catalog
+
+ENV PRODUCT_CATALOG_PORT=3550
+
+EXPOSE 3550
 
 USER nonroot:nonroot
 
-EXPOSE 8080
-
-ENTRYPOINT ["/app/product-catalog"]
+ENTRYPOINT ["./product-catalog"]
 ```
 
 ### `.dockerignore` (`src/product-catalog/.dockerignore`)
@@ -68,56 +70,27 @@ README.md
 *_test.go
 ```
 
-### Build & Verify
-
-```bash
-DOCKER_BUILDKIT=1 docker build -t product-catalog:dev .
-docker images product-catalog:dev
-```
-Run it in PowerShell with:
 
 ```PowerShell
-docker run -d --name product-catalog -p 8080:8080 `
-  -e PRODUCT_CATALOG_PORT=8080 `
-  -e DB_CONNECTION_STRING="postgres://user:password@host.docker.internal:5432/otel?sslmode=disable" `
-  product-catalog:dev
+docker build --no-cache \
+  -f src/product-catalog/Dockerfile \
+  -t product-catalog:local .
 ```
-### Basic test (without DB, just to verify the container starts):
+
+
 
 ```PowerShell
-docker run --rm -p 8080:8080 product-catalog:dev
-```
-# (Note: Since your main.go connects to PostgreSQL on startup via DB_CONNECTION_STRING, it will log a DB connection error and exit if Postgres isn't running yet—that's expected.)
-
-### Check logs / remove container:
-
-```PowerShell
-docker logs -f product-catalog
-docker rm -f product-catalog
-```
+docker run -d \
+  --name product-catalog \
+  -p 3550:3550 \
+  product-catalog:local
 ---
 
 ## Why & How It Was Built
 
-| Choice | Implementation | Benefit |
-| :--- | :--- | :--- |
-| **Multi-stage build** | `builder` → `runtime` | Discards Go SDK & source (~850 MB → ~18 MB) |
-| **Layer ordering** | `go.mod` / `go.sum` before `COPY . .` | Code edits skip re-downloading Go modules |
-| **BuildKit cache mounts** | `--mount=type=cache` | Speeds up CI builds across runs |
-| **`CGO_ENABLED=0`** | Pure-Go static binary (`lib/pq` needs no Cgo) | No `glibc` dependency; runs on `distroless/static` |
-| **`-trimpath -ldflags="-s -w"`** | Strips debug symbols & local file paths | Smaller binary; hides CI workspace paths |
-| **Distroless `:nonroot`** | `gcr.io/distroless/static-debian12:nonroot` | No shell, no `apk`/`apt`; runs as UID `65532` |
-| **Multi-arch args** | `TARGETOS` / `TARGETARCH` | Supports both x86 (`amd64`) & AWS Graviton (`arm64`) |
-| **`.dockerignore`** | Ignores `*.exe`, `*.bak`, `*_test.go` | Keeps build context small and cache clean |
 
 ---
 
-## How It Fits the EKS + GitOps Architecture
-
-- **CI/CD & ECR:** Near-zero OS CVEs in Trivy/ECR scans; tagged with immutable Git commit SHAs (never `:latest`).
-- **EKS Pod Security:** Matches `runAsNonRoot: true`, `runAsUser: 65532`, `readOnlyRootFilesystem: true`, and `capabilities: { drop: ["ALL"] }`.
-- **HPA & PDB:** ~18 MB image pulls in seconds when HPA scales `1 → 5` at 70% CPU or during rolling updates protected by a PodDisruptionBudget.
-- **Graceful Shutdown:** Exec-form `ENTRYPOINT` keeps the Go binary as PID 1 so Kubernetes `SIGTERM` drains gRPC connections cleanly.
 
 ---
 
@@ -146,40 +119,16 @@ docker rm -f product-catalog
 
 
 
-### Simple steps:
+### 
+Test your Product Catalog
+Once installed, run:
 
-Stage 1 (Builder): Download Go packages (go mod download) and compile your code into a single binary file (go build).
 
-Stage 2 (Runtime): Throw away the Go compiler and source code, copy only that one binary into a tiny, locked-down image (distroless), and run it.
-
-The extra flags (--mount=type=cache, TARGETARCH, -ldflags="-s -w") are just optional polish to make CI builds faster, the binary smaller, and the image work on both x86 and AWS Graviton nodes.
-
-If you want the bare-minimum version that is easiest to read and memorize:
-
-```dockerfile
-FROM golang:1.26-alpine AS builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/product-catalog .
-
-FROM gcr.io/distroless/static-debian12:nonroot
-WORKDIR /app
-COPY --from=builder --chown=nonroot:nonroot /out/product-catalog /app/product-catalog
-ENV PRODUCT_CATALOG_PORT=8080
-USER nonroot:nonroot
-EXPOSE 8080
-ENTRYPOINT ["/app/product-catalog"]
+```install-grpcurl
+Using Windows PowerShell (recommended)
+If you have Go installed, run:
+go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest]
 ```
-
-### Both work the exact same way—the first one just adds build caching and multi-arch support for
-
-### EKS & GitOps
-9. **Why IRSA instead of AWS credentials in environment variables?**
-   IRSA binds a Kubernetes `ServiceAccount` to an IAM Role via OIDC, issuing short-lived least-privilege STS tokens with zero hardcoded secrets.
-10. **How does ArgoCD prevent configuration drift?**
-    With automated self-heal enabled, ArgoCD continuously reconciles EKS state against Git and automatically reverts manual `kubectl` changes.
 
 
 ### Pre-Build Source Code Checklist (Interview Question)
