@@ -317,15 +317,52 @@ ENTRYPOINT ["java", \
 ### Option B: Bare-Minimum / Easy-to-Remember Version
 
 ```dockerfile
-FROM eclipse-temurin:21-jdk-jammy AS builder
-WORKDIR /workspace/src/recommendation
-COPY pb/ /workspace/pb/
-COPY src/recommendation/ .
-RUN chmod +x ./gradlew && ./gradlew --no-daemon bootJar -x test && rm -f build/libs/*-plain.jar
 
-FROM gcr.io/distroless/java21-debian12:nonroot
-COPY --from=builder /workspace/src/recommendation/build/libs/*.jar /app/app.jar
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+FROM python:3.12.8-slim-bookworm AS builder
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VENV_PATH=/opt/venv
+
+RUN python -m venv "${VENV_PATH}"
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+COPY src/recommendation/requirements.txt /tmp/requirements.txt
+
+RUN pip install --no-cache-dir "setuptools<81" \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && opentelemetry-bootstrap -a install
+
+
+FROM python:3.12.8-slim-bookworm AS release
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VENV_PATH=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}" \
+    RECOMMENDATION_PORT=9001
+
+WORKDIR /app
+
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
+
+COPY --from=builder --chown=app:app /opt/venv /opt/venv
+
+COPY --chown=app:app \
+    src/recommendation/demo_pb2.py \
+    src/recommendation/demo_pb2_grpc.py \
+    src/recommendation/logger.py \
+    src/recommendation/metrics.py \
+    src/recommendation/recommendation_server.py \
+    ./
+
+EXPOSE 9001
+
+USER 10001:10001
+
+ENTRYPOINT ["python", "recommendation_server.py"]
+
 ```
 
 ---
@@ -335,7 +372,7 @@ ENTRYPOINT ["java", "-jar", "/app/app.jar"]
 **Build from repository root:**
 
 ```bash
-docker build -f src/recommendation/Dockerfile -t recommendation:latest .
+docker build --no-cache -f src/recommendation/Dockerfile -t recommendation:local .
 ```
 
 **Run locally (standard):**
@@ -343,58 +380,48 @@ docker build -f src/recommendation/Dockerfile -t recommendation:latest .
 ```bash
 docker run -d \
   --name recommendation \
-  -p 8080:8080 \
-  -e RECOMMENDATION_CATALOG_TIMEOUT_MS=2000 \
-  -e OTEL_SERVICE_NAME=recommendation \
-  -e OTEL_EXPORTER_OTLP_ENDPOINT=[http://host.docker.internal:4317](http://host.docker.internal:4317) \
-  recommendation:latest
+  -p 9001:9001 \
+  recommendation:local
 ```
 
 **Run locally (hardened to mirror EKS pod security):**
 
 ```bash
-docker run -d \
-  --name recommendation \
-  -p 8080:8080 \
-  --memory=512m \
-  --cpus=0.5 \
-  --read-only \
-  --tmpfs /tmp \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
-  -e RECOMMENDATION_CATALOG_TIMEOUT_MS=2000 \
-  recommendation:latest
+
 ```
 
 ---
 
 ## 5. Interview Cross-Questions & Quick Answers
 
-**Q1: Why use `distroless` instead of `alpine` (`eclipse-temurin:21-jre-alpine`)?**
-- **Security:** Distroless has no shell (`/bin/sh`), no `apk`, and no OS utilities—an attacker with RCE has nothing to pivot with, and Trivy/ECR reports far fewer CVEs.
-- **Compatibility:** Distroless Debian uses `glibc` (matching standard JVM and gRPC native libraries), avoiding subtle `musl` DNS/JNI issues seen on Alpine.
+```dockerfile
+```
 
-**Q2: How do you debug or run Kubernetes health checks if there is no shell or `curl` inside distroless?**
-- **Health checks:** EKS/Kubernetes uses native `grpc` or `httpGet` readiness/liveness probes handled by the kubelet directly over the network—no `curl` needed inside the container.
-- **Debugging:** Use `kubectl debug -it <pod> --image=busybox --target=recommendation` (ephemeral debug containers) instead of shipping shells in production images.
+```bash
 
-**Q3: Why build from the repo root instead of `src/recommendation/`?**
-- `build.gradle` compiles protobufs from `../../pb/demo.proto`. Docker cannot `COPY` files outside its build context, so building from the repo root keeps `pb/` accessible without duplicating shared proto files.
+```
 
-**Q4: Why `-XX:MaxRAMPercentage=75.0` instead of `-Xmx`?**
-- Hardcoding `-Xmx` breaks when Helm/Kustomize changes pod memory limits across `dev` and `prod`. `MaxRAMPercentage=75.0` dynamically sizes the JVM heap to 75% of the container's cgroup memory limit, leaving 25% for metaspace, threads, and off-heap buffers.
+```bash
 
-**Q5: Why `-XX:+ExitOnOutOfMemoryError`?**
-- Without it, a JVM hitting OOM can stay alive in a degraded zombie state while failing requests. Exiting immediately lets Kubernetes restart the pod cleanly and trigger PodRestart alerts.
+```
 
-**Q6: Why strip `*-plain.jar` before copying to the runtime stage?**
-- Spring Boot's `bootJar` task often leaves a `*-plain.jar` (without dependencies) next to the executable fat JAR in `build/libs/`. Copying `*.jar` to a single file `/app/app.jar` fails if two JARs exist, so filtering out `*-plain.jar` guarantees the right artifact is copied.
+```dockerfile
+```
+```bash
 
-**Q7: Why `-x test` inside the Dockerfile?**
-- Unit/integration tests run as an earlier, dedicated step in the CI pipeline. Skipping tests inside `docker build` avoids running them twice and keeps container builds fast.
+```
 
-**Q8: Why `--no-daemon` in Gradle inside Docker?**
-- The Gradle daemon stays alive in the background waiting for future builds, which wastes memory inside an ephemeral container build step and adds zero value.
+```bash
 
-**Q9: How do you handle `readOnlyRootFilesystem: true` in EKS for a Spring Boot app?**
-- Mount an `emptyDir` volume at `/tmp` in the Kubernetes Pod spec so Spring/Tomcat/gRPC can write temporary files while keeping the container root filesystem immutable.
+```
+
+```dockerfile
+```
+
+```bash
+
+```
+
+```bash
+
+```
