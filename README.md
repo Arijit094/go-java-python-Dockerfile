@@ -515,3 +515,18 @@ docker run -d \
   -e OTEL_SERVICE_NAME=frontend-proxy \
   frontend-proxy:local
 ```
+
+# Verify all endpoints through Envoy (localhost:8082) return 200
+```
+curl -s -o /dev/null -w "Home:            %{http_code}\n" http://localhost:8082/
+curl -s -o /dev/null -w "Products:        %{http_code}\n" http://localhost:8082/api/products
+curl -s -o /dev/null -w "Recommendations: %{http_code}\n" "http://localhost:8082/api/recommendations?productIds=0PUK6V6FV0"
+curl -s -o /dev/null -w "Ads:             %{http_code}\n" "http://localhost:8082/api/data?contextKeys=telescopes"
+curl -s -o /dev/null -w "Image:           %{http_code}\n" http://localhost:8082/images/products/NationalParkFoundationExplorascope.jpg
+```
+
+# Confirm telemetry is reaching otel-collector
+
+```
+docker compose logs otel-collector 2>&1 | grep -o 'service.name: Str([^)]*)' | sort -u
+```
