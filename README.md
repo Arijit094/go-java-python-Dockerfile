@@ -417,9 +417,12 @@ docker run -d \
 
 ```dockerfile
 ```
-
+### Before writing compose.yml, check the exact env vars and mounts of the 7 containers product-catalog, ad-service, frontend-proxy) :
 ```bash
-
+for c in product-catalog ad-service frontend-proxy; do
+  echo "=== $c ==="
+  docker inspect -f 'Env: {{json .Config.Env}}{{"\n"}}Mounts: {{json .Mounts}}' "$c"
+done
 ```
 
 ```bash
