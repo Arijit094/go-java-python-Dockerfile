@@ -423,5 +423,92 @@ docker run -d \
 ```
 
 ```bash
+# 0. Create shared network
+docker network create astronomy-network
 
+# 1. OpenTelemetry Collector
+docker run -d \
+  --name otel-collector \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 4317:4317 \
+  -p 4318:4318 \
+  -v "$PWD/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  otel/opentelemetry-collector-contrib:latest
+
+# 2. Product Catalog
+docker run -d \
+  --name product-catalog \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 3550:3550 \
+  -e PRODUCT_CATALOG_PORT=3550 \
+  product-catalog:local
+
+# 3. Ad Service
+docker run -d \
+  --name ad-service \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 9555:9555 \
+  -e AD_PORT=9555 \
+  ad-service:local
+
+# 4. Recommendation
+docker run -d \
+  --name recommendation \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 9001:9001 \
+  -e RECOMMENDATION_PORT=9001 \
+  -e PRODUCT_CATALOG_ADDR=product-catalog:3550 \
+  -e OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317 \
+  -e OTEL_SERVICE_NAME=recommendation \
+  -e PYTHONUNBUFFERED=1 \
+  recommendation:local
+
+# 5. Image Provider
+docker run -d \
+  --name image-provider \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 8081:8081 \
+  -e IMAGE_PROVIDER_PORT=8081 \
+  -e OTEL_COLLECTOR_HOST=otel-collector \
+  -e OTEL_COLLECTOR_PORT_GRPC=4317 \
+  -e OTEL_SERVICE_NAME=image-provider \
+  image-provider:local
+
+# 6. Frontend
+docker run -d \
+  --name astronomy-frontend \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -e PORT=8080 \
+  -e PRODUCT_CATALOG_ADDR=product-catalog:3550 \
+  -e RECOMMENDATION_ADDR=recommendation:9001 \
+  -e AD_ADDR=ad-service:9555 \
+  -e ENV_PLATFORM=local \
+  -e WEB_OTEL_SERVICE_NAME=frontend-web \
+  -e PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces \
+  -e OTEL_COLLECTOR_HOST=otel-collector \
+  astronomy-frontend:latest
+
+# 7. Frontend Proxy (Envoy)
+docker run -d \
+  --name frontend-proxy \
+  --network astronomy-network \
+  --restart unless-stopped \
+  -p 8082:8080 \
+  -e ENVOY_PORT=8080 \
+  -e FRONTEND_HOST=astronomy-frontend \
+  -e FRONTEND_PORT=8080 \
+  -e IMAGE_PROVIDER_HOST=image-provider \
+  -e IMAGE_PROVIDER_PORT=8081 \
+  -e OTEL_COLLECTOR_HOST=otel-collector \
+  -e OTEL_COLLECTOR_PORT_GRPC=4317 \
+  -e OTEL_COLLECTOR_PORT_HTTP=4318 \
+  -e OTEL_SERVICE_NAME=frontend-proxy \
+  frontend-proxy:local
 ```
