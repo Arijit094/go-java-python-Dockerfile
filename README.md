@@ -382,6 +382,9 @@ docker run -d \
   --name recommendation \
   -p 9001:9001 \
   recommendation:local
+
+
+kubectl exec -it <pod-name> -n dev -- env
 ```
 
 **Run locally (hardened to mirror EKS pod security):**
